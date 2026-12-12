@@ -1,70 +1,206 @@
-from django.shortcuts import get_object_or_404, render
-# Можно лучше:
-# При использовании часового пояса отличного от UTC, будет
-# выскакивать warning, поэтому лучше заменить время на это
-# from django.utils import timezone и использовать timezone вместо datetime.
-from django.utils.timezone import now
+from django.contrib.auth import get_user_model
+from django.contrib.auth.decorators import login_required
+from django.contrib.auth.forms import UserCreationForm
+from django.core.paginator import Paginator
+from django.db.models import Count
+from django.http import Http404
+from django.shortcuts import get_object_or_404, redirect, render
+from django.utils import timezone
 
 from core.constants import POSTS_BY_PAGE
-from .models import Category, Post
+from .forms import CommentForm, PostForm, ProfileForm
+from .models import Category, Comment, Post
+
+User = get_user_model()
 
 
-# Надо исправить:
-# Вызов now() на уровне модуля недопустим.
-# POSTS = Post.objects.filter(..., pub_date__lt=now(),) Так делать нельзя.
-# NOW = now()
-
-# Надо исправить:
-# Выносим повторяющийся код в функцию.
-# Можно лучше:
-# Можно рассказать про менеджеры моделей и queryset и вынести туда.
 def filtered_select_posts(posts):
-    # Можно лучше: Тут может быть queryset, а может быть Post.objects,
-    # лучше так, как тут, но нужно рассказать про эту версию.
-    # Можно лучше:
-    # Студенты проходили в теории оптимизацию запросов, напоминаем им об этом.
-    # https://django.fun/tutorials/select_related-i-prefetch_related-v-django/
     return posts.select_related(
         'author', 'category', 'location'
     ).filter(
         is_published=True,
-        pub_date__lte=now(),
+        pub_date__lte=timezone.now(),
         category__is_published=True,
-    )
+    ).annotate(
+        comment_count=Count('comments')
+    ).order_by('-pub_date')
 
 
 def index(request):
-    post_list = filtered_select_posts(Post.objects)[:POSTS_BY_PAGE]
-    # Надо исправить:
-    # Тут чаще всего есть и сортировка и срез 5 постов, убираем сортировку
-    # в модель, а срез в константу.
-    return render(request, 'blog/index.html', {'post_list': post_list})
+    posts = filtered_select_posts(Post.objects)
+    page_obj = Paginator(posts, POSTS_BY_PAGE).get_page(
+        request.GET.get('page')
+    )
+    return render(request, 'blog/index.html', {'page_obj': page_obj})
 
 
 def post_detail(request, post_id):
-    # Надо исправить:
-    # Тут студенты часто в get_object_or_404 вставляют еще и filter,
-    # объясняем им, что шорткат может принимать так же несколько аргументов.
-    # Надо исправить:
-    # ВНИМАНИЕ! Студенты любят писать тут .values(), он тут не нужен,
-    # обсуждение тут https://app.pachca.com/chats?thread_id=1960571
     post = get_object_or_404(
-        filtered_select_posts(Post.objects),
-        id=post_id
+        Post.objects.select_related(
+            'author', 'category', 'location'
+        ).annotate(comment_count=Count('comments')),
+        pk=post_id,
     )
-    return render(request, 'blog/detail.html', {'post': post})
+    is_author = (
+        request.user.is_authenticated
+        and post.author_id == request.user.pk
+    )
+    is_public = (
+        post.is_published
+        and post.pub_date <= timezone.now()
+        and post.category is not None
+        and post.category.is_published
+    )
+    if not (is_author or is_public):
+        raise Http404
+
+    return render(request, 'blog/detail.html', {
+        'post': post,
+        'comments': post.comments.select_related('author').all(),
+        'form': CommentForm(),
+    })
 
 
 def category_posts(request, category_slug):
     category = get_object_or_404(
         Category, slug=category_slug, is_published=True
     )
-    # Можно лучше:
-    # Напоминаем, что достать посты можно из категории, используя related_name.
-    post_list = filtered_select_posts(category.posts)
-    # Надо исправить:
-    # Фильтрация по категории должна происходить по объекту, а не по слаг.
+    posts = filtered_select_posts(category.posts)
+    page_obj = Paginator(posts, POSTS_BY_PAGE).get_page(
+        request.GET.get('page')
+    )
     return render(request, 'blog/category.html', {
-        'post_list': post_list,
-        'category': category
+        'page_obj': page_obj,
+        'category': category,
+    })
+
+
+def profile(request, username):
+    profile_user = get_object_or_404(User, username=username)
+    posts = Post.objects.filter(
+        author=profile_user
+    ).select_related(
+        'author', 'category', 'location'
+    ).annotate(
+        comment_count=Count('comments')
+    ).order_by('-pub_date')
+    page_obj = Paginator(posts, POSTS_BY_PAGE).get_page(
+        request.GET.get('page')
+    )
+    return render(request, 'blog/profile.html', {
+        'profile': profile_user,
+        'page_obj': page_obj,
+    })
+
+
+@login_required
+def create_post(request):
+    form = PostForm(request.POST or None, request.FILES or None)
+    if request.method == 'POST' and form.is_valid():
+        post = form.save(commit=False)
+        post.author = request.user
+        post.save()
+        return redirect('blog:profile', username=request.user.username)
+    return render(request, 'blog/create.html', {'form': form})
+
+
+@login_required
+def edit_post(request, post_id):
+    post = get_object_or_404(Post, pk=post_id)
+    if post.author_id != request.user.pk:
+        return redirect('blog:post_detail', post_id=post.pk)
+
+    form = PostForm(
+        request.POST or None,
+        request.FILES or None,
+        instance=post,
+    )
+    if request.method == 'POST' and form.is_valid():
+        form.save()
+        return redirect('blog:post_detail', post_id=post.pk)
+    return render(request, 'blog/create.html', {'form': form})
+
+
+@login_required
+def delete_post(request, post_id):
+    post = get_object_or_404(Post, pk=post_id)
+    if post.author_id != request.user.pk:
+        return redirect('blog:post_detail', post_id=post.pk)
+    form = PostForm(instance=post)
+    if request.method == 'POST':
+        post.delete()
+        return redirect('blog:profile', username=request.user.username)
+    return render(request, 'blog/create.html', {'form': form})
+
+
+@login_required
+def add_comment(request, post_id):
+    post = get_object_or_404(Post, pk=post_id)
+    form = CommentForm(request.POST or None)
+    if request.method == 'POST' and form.is_valid():
+        comment = form.save(commit=False)
+        comment.post = post
+        comment.author = request.user
+        comment.save()
+    return redirect('blog:post_detail', post_id=post.pk)
+
+
+@login_required
+def edit_comment(request, post_id, comment_id):
+    comment = get_object_or_404(
+        Comment, pk=comment_id, post_id=post_id
+    )
+    if comment.author_id != request.user.pk:
+        return redirect('blog:post_detail', post_id=post_id)
+
+    form = CommentForm(
+        request.POST or None,
+        instance=comment,
+    )
+    if request.method == 'POST' and form.is_valid():
+        form.save()
+        return redirect('blog:post_detail', post_id=post_id)
+    return render(request, 'blog/comment.html', {
+        'comment': comment,
+        'form': form,
+    })
+
+
+@login_required
+def delete_comment(request, post_id, comment_id):
+    comment = get_object_or_404(
+        Comment, pk=comment_id, post_id=post_id
+    )
+    if comment.author_id != request.user.pk:
+        return redirect('blog:post_detail', post_id=post_id)
+    if request.method == 'POST':
+        comment.delete()
+        return redirect('blog:post_detail', post_id=post_id)
+    return render(request, 'blog/comment.html', {'comment': comment})
+
+
+@login_required
+def edit_profile(request):
+    form = ProfileForm(
+        request.POST or None,
+        instance=request.user,
+    )
+    if request.method == 'POST' and form.is_valid():
+        form.save()
+        return redirect(
+            'blog:profile',
+            username=request.user.username,
+        )
+    return render(request, 'registration/registration_form.html', {
+        'form': form,
+    })
+
+
+def registration(request):
+    form = UserCreationForm(request.POST or None)
+    if request.method == 'POST' and form.is_valid():
+        form.save()
+        return redirect('login')
+    return render(request, 'registration/registration_form.html', {
+        'form': form,
     })
